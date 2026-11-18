@@ -145,6 +145,7 @@ impl Backplane {
     /// The hub answered (at start, and after each restart): when an update moved the install to another build (launch::moved_build), this window is
     /// the old build's program, so it puts its drafts away and starts the new one with the same arguments, as closing and opening it would.
     fn to_moved_build(&mut self)->bool{
+        if selfupdate::on_trial(){return false} // a trial (selfupdate.rs) is not CURRENT until its window is up
         let Some(app)=std::env::current_exe().ok().and_then(|me|launch::moved_build(&me)) else {return false};
         /* i18n-ok: a log line */ eprintln!("GPUI_LOG {}",serde_json::json!({"moved_build":app.display().to_string()}));
         self.before_exit();
@@ -206,6 +207,7 @@ impl Backplane {
             Event::Data(tag, v) if tag == "dock-probe" => screens::plotview::dock_probe_reply(self, &v),
             Event::Data(tag, v) if tag == "dock-watch" => self.dock_watch(&v, cx),
             Event::Data(tag,v) if tag==streamer::TAG => self.streamer_ids(&v,cx),
+            Event::Data(tag,v) if tag=="hubupd" => { selfupdate::hub_said(&v); cx.notify(); }
             Event::Data(tag,v) if tag=="names" => { screens::xprobe::got_names(self,&v); cx.notify(); }
             Event::Data(tag,v) if tag=="xsel" => { screens::xprobe::got_select(self,&v); cx.notify(); }
             Event::Data(tag,v) if tag=="xsel-tap" => { eprintln!("GPUI_LOG {}",serde_json::json!({"event":"xprobe_tap","ok":v["ok"],"kicad":v["kicad"],"found":v["found"],"error":v["error"]})); }
@@ -216,11 +218,12 @@ impl Backplane {
             // the first message of a thread a page's Send made: refused, the text comes back (never merged) and the error shows; taken, it is done
             Event::Rpc("first-message",ok,why)=>{ let text=self.screens.projects.sending.take(); if !ok { self.screens.projects.refused=why; if let Some(t)=text { let now=self.input.read(cx).content.to_string(); if let Some(t)=screens::projects::give_back(t,&now,&mut self.screens.projects.restore) { self.input.update(cx,|i,cx|i.set(t,cx)); } } } cx.notify(); },
             Event::Term(key,pid,b,reset,state)=>self.term_frame(&key,pid,&b,reset,state,cx),
-            Event::Hello=>{if self.to_moved_build(){return}self.streamer_hello(cx);let was=std::mem::replace(&mut self.had_hello,true);self.term_rejoin();if was{self.kicad_rejoin(cx);/* the viewer's state again on the new connection (whose page holds KiCad: Follow agent, kicad/follow.rs) */self.screens.last_state.clear();screens::plotview::report_state(self);}self.screens.unsent.live=true;self.send_unsent();},
+            Event::Hello=>{if self.to_moved_build(){return}self.ask_hub_update(cx);self.streamer_hello(cx);let was=std::mem::replace(&mut self.had_hello,true);self.term_rejoin();if was{self.kicad_rejoin(cx);/* the viewer's state again on the new connection (whose page holds KiCad: Follow agent, kicad/follow.rs) */self.screens.last_state.clear();screens::plotview::report_state(self);}self.screens.unsent.live=true;self.send_unsent();},
             Event::Star(v)=>self.star_offer(&v,cx),
             Event::TmNotice(v)=>self.tm_notice(&v,cx),
             Event::GpNotice(v)=>self.gp_notice(&v,cx),
             Event::Rpc("project-push",ok,why)=>{ if !ok { self.error=why; } let pid=self.screens.projects.home.pid.clone(); if !pid.is_empty() { screens::projects::ask_home(self,&pid); } cx.notify(); },
+            Event::Rpc("hubchk",_,_)=>{cx.spawn(async move|this,cx|{cx.background_executor().timer(Duration::from_secs(20)).await;let _=this.update(cx,|this,cx|this.ask_hub_update(cx));}).detach();},
             Event::Rpc("mgmt",ok,why)=>{self.screens.mgmt.error=if ok{String::new()}else{why};cx.notify();},
             Event::Rpc(tag,ok,why)=>if tag=="term"{if !ok{self.error=format!("Terminal: {why}");}}else if tag=="google"{screens::google::done(self,ok,&why)}else if tag.starts_with("acct"){screens::accounts::done(self,tag,ok,&why,cx)}else if tag=="fileopen" {if !ok {self.error=why;}} else if tag=="plan" {screens::mgmt_plan::answered(self,ok,&why,cx)} else if tag.starts_with("files") {screens::filesui::rpc_done(self,tag,ok,&why,cx)} else {screens::settings::rpc_done(self,tag,ok,&why,cx)},
             Event::PlotTooBig(n)=>self.screens.plot.too_big(n),
@@ -258,6 +261,8 @@ impl Backplane {
     /// A press of a `local:<name>` button in the settings dialog: this device's own setting, applied here and kept in the local file; the hub hears nothing.
     pub fn local_press(&mut self,name:&str,value:&str,cx:&mut Context<Self>){
         if name=="app-check"{self.app_check(cx);return;}
+        if name=="app-restart"{if selfupdate::restart(){quit_later(cx);}return;}
+        if name=="hub-check"{let _=self.tx.try_send(hub::Command::Rpc("update.check".into(),screens::settings::Secret(serde_json::json!({})),"hubchk"));return;}
         if !self.local.set(name,value){return;}
         if name=="app-channel"{self.local.save();self.app_check(cx);}
         if name=="sidebar-open"{self.sidebar_open=self.local.sidebar_open;}
@@ -272,6 +277,13 @@ impl Backplane {
         let Some(mut child)=selfupdate::check() else {return};
         cx.spawn(async move|this,cx|{for _ in 0..1200 {cx.background_executor().timer(Duration::from_millis(500)).await;let done=child.try_wait().map_or(true,|s|s.is_some());if this.update(cx,|_,cx|cx.notify()).is_err()||done{break}}}).detach();
         cx.notify();
+    }
+    /// The hub's `update.status` (its version and channel: selfupdate.rs follows its channel and compares its version), asked at each connection and
+    /// hourly while the window is open.
+    pub fn ask_hub_update(&mut self,cx:&mut Context<Self>){
+        let _=self.tx.try_send(hub::Command::Rpc("update.status".into(),screens::settings::Secret(serde_json::json!({})),"hubupd"));
+        static HOURLY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+        if !HOURLY.swap(true,std::sync::atomic::Ordering::SeqCst){cx.spawn(async move|this,cx|{loop{cx.background_executor().timer(Duration::from_secs(3600)).await;if this.update(cx,|this,_|{let _=this.tx.try_send(hub::Command::Rpc("update.status".into(),screens::settings::Secret(serde_json::json!({})),"hubupd"));}).is_err(){break}}}).detach();}
     }
     /// The gear: this device's page opens at once (no round trip), and the hub is asked for its pages beside it.
     pub fn open_settings(&mut self,cx:&mut Context<Self>){
